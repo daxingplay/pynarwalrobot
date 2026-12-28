@@ -1,0 +1,42 @@
+[project]
+name = "pynarwalrobot"
+version = "0.1.0"
+description = "Async Python library for controlling Narwal robot vacuums (CN cloud & J1 encrypted WebSocket API)"
+authors = [{name = "daxingplay", email = "daxingplay@gmail.com"}]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["narwal", "vacuum", "robot", "home-assistant", "iot", "async"]
+dependencies = [
+    "aiohttp>=3.8.0",
+    "cryptography>=41.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/daxingplay/pynarwalrobot"
+Repository = "https://github.com/daxingplay/pynarwalrobot"
+Issues = "https://github.com/daxingplay/pynarwalrobot/issues"
+
+[tool.poetry]
+packages = [{include = "pynarwalrobot"}]
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=7.3.0"
+pytest-asyncio = ">=0.20.0"
+pytest-cov = ">=4.0.0"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.coverage.report]
+exclude_lines = ["raise NotImplementedError", "TYPE_CHECKING", "@overload"]
+fail_under = 85
+show_missing = true
+
+[tool.coverage.run]
+branch = true
+source = ["pynarwalrobot"]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
