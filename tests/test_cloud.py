@@ -442,3 +442,103 @@ async def test_invalid_json_http_200_wraps_as_connection_error_and_falls_back():
     assert devices[0].device_id == "11-04-fa-1f"
     assert devices[0].name == "Narwal J1"
     assert devices[0].firmware_version == "v4.2.0"
+
+
+@pytest.mark.asyncio
+async def test_request_edge_cases_timeouts_response_shapes_and_schemes():
+    from pynarwalrobot.cloud import _is_response_ok
+
+    # Cover all branches of _is_response_ok
+    assert _is_response_ok("/any", {"success": True}) is True
+    assert _is_response_ok("/any", {"success": False}) is False
+    assert _is_response_ok("/any", {"status": 0}) is True
+    assert _is_response_ok("/robot/info/", {"status": 400}) is True
+    assert _is_response_ok("/user/info", {"status": 400}) is False
+
+    mode = {"case": "timeout"}
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
+        if mode["case"] == "timeout":
+            raise TimeoutError("timed out")
+        if mode["case"] == "non_dict":
+            return _FakeResp([1, 2, 3])
+        if mode["case"] == "login_no_token":
+            return _FakeResp({"code": 0, "result": {}})
+        if mode["case"] == "refresh_empty_then_login":
+            if url.endswith(PATH_TOKEN_REFRESH):
+                return _FakeResp({"code": 0, "result": {}})
+            if url.endswith(PATH_LOGIN_PHONE_PW):
+                return _FakeResp({"code": 0, "result": {"token": "relogged-tok"}})
+        if mode["case"] == "devices_and_schemes":
+            if url.endswith(PATH_DEVICE_LIST):
+                return _FakeResp(
+                    {
+                        "code": 0,
+                        "result": {
+                            "deviceInfoList": [
+                                "not-a-dict",
+                                {"deviceName": "missing-id"},
+                                {"deviceId": "dev-1"},
+                            ]
+                        },
+                    }
+                )
+            if url.endswith(PATH_ROBOT_LIST):
+                return _FakeResp({"status": 400, "err_code": 20000, "result": "not-a-list"})
+            if url.endswith(PATH_ROBOT_INFO):
+                return _FakeResp({"status": 400, "err_code": 20000, "result": {"robot_id": "r1"}})
+            if url.endswith(PATH_ROBOT_SCHEME):
+                return _FakeResp(
+                    {
+                        "status": 400,
+                        "err_code": 20000,
+                        "result": [
+                            "not-a-dict",
+                            {
+                                "scheme_id": "s1",
+                                "scheme_name": "List Scheme",
+                                "scheme_detail": "1,2",
+                                "humidity": "0,1",
+                            },
+                        ],
+                    }
+                )
+        raise AssertionError((mode["case"], url))
+
+    session = _FakeSession(handler)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+
+    # Timeout raises NarwalConnectionError
+    with pytest.raises(NarwalConnectionError):
+        await cloud.get_map_info("rid")
+
+    # Non-dict JSON body raises NarwalError
+    mode["case"] = "non_dict"
+    with pytest.raises(NarwalError):
+        await cloud.get_map_info("rid")
+
+    # Login returning empty token raises NarwalAuthError
+    mode["case"] = "login_no_token"
+    with pytest.raises(NarwalAuthError):
+        await cloud.login()
+
+    # Refresh returning no token falls back to full login; also works with refresh_token=None
+    mode["case"] = "refresh_empty_then_login"
+    cloud.refresh_token = "rt"
+    assert await cloud.refresh_or_relogin() == "relogged-tok"
+    cloud.refresh_token = None
+    assert await cloud.refresh_or_relogin() == "relogged-tok"
+
+    # Non-dict/missing-id device items skipped; non-list legacy list -> []; list-shaped schemes
+    mode["case"] = "devices_and_schemes"
+    devices = await cloud.get_devices()
+    assert len(devices) == 1
+    assert devices[0].device_id == "dev-1"
+    assert devices[0].robot_id == "r1"
+
+    schemes = await cloud.get_clean_schemes("r1", scheme_type=CLEAN_MODE_MOP)
+    assert len(schemes) == 1
+    assert schemes[0].clean_mode == CLEAN_MODE_MOP
+    assert schemes[0].clean_order == [1, 2]
+    assert schemes[0].humidity == [0, 1]

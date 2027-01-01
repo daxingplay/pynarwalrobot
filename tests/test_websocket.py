@@ -810,3 +810,274 @@ async def test_cancelled_command_cleans_up_pending_during_send_and_wait():
     assert len(ws._pending) == 0
 
     await ws.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_connect_auto_login_cached_url_retries_and_errors():
+    from pynarwalrobot import NarwalConnectionError
+
+    req_info = aiohttp.RequestInfo(
+        url=aiohttp.client.URL("wss://ws.zhinengtuodi.com/app_websocket"),
+        method="GET",
+        headers={},
+        real_url=aiohttp.client.URL("wss://ws.zhinengtuodi.com/app_websocket"),
+    )
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+
+    def _ok_ws() -> _FakeWS:
+        return _FakeWS(
+            lambda req: {
+                "request_id": req["request_id"],
+                "machine_id": req["machine_id"],
+                "service": req["service"],
+                "code": 0,
+                "result": {},
+            }
+        )
+
+    class _SequenceSession:
+        def __init__(self, actions: list[Any]) -> None:
+            self._actions = list(actions)
+            self.urls: list[str] = []
+
+        async def ws_connect(self, url: str, **kwargs: Any) -> _FakeWS:
+            self.urls.append(url)
+            action = self._actions.pop(0)
+            if isinstance(action, Exception):
+                raise action
+            return action
+
+    # 1. Auto-login on connect when access_token is None, and auto-connect in send_command
+    s1 = _SequenceSession([_ok_ws()])
+    cloud1 = NarwalCloudClient(s1, mobile="138", password="pw")  # type: ignore[arg-type]
+
+    async def _fake_login() -> str:
+        cloud1.access_token = "auto-tok"
+        return "auto-tok"
+
+    cloud1.login = AsyncMock(side_effect=_fake_login)  # type: ignore[method-assign]
+    cloud1.get_websocket_url = AsyncMock(return_value="wss://ws1.example/ws")  # type: ignore[method-assign]
+    ws1 = NarwalJ1WebSocketClient(s1, cloud1, device)  # type: ignore[arg-type]
+    await ws1.locate()
+    cloud1.login.assert_awaited_once()
+    await ws1.disconnect()
+
+    # 2. Cached URL fails with 401 -> refreshes token + URL and connects
+    s2 = _SequenceSession([aiohttp.ClientResponseError(req_info, (), status=401), _ok_ws()])
+    cloud2 = NarwalCloudClient(s2, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud2.access_token = "tok"
+    cloud2.refresh_or_relogin = AsyncMock(return_value="new-tok")  # type: ignore[method-assign]
+    cloud2.get_websocket_url = AsyncMock(return_value="wss://ws-fresh.example/ws")  # type: ignore[method-assign]
+    ws2 = NarwalJ1WebSocketClient(s2, cloud2, device)  # type: ignore[arg-type]
+    ws2._ws_url = "wss://ws-stale.example/ws"
+    await ws2.connect()
+    assert s2.urls == ["wss://ws-stale.example/ws", "wss://ws-fresh.example/ws"]
+    await ws2.disconnect()
+
+    # 3. Cached URL fails with 500 -> refreshes URL and connects; retry 500 -> NarwalConnectionError
+    s3 = _SequenceSession(
+        [
+            aiohttp.ClientResponseError(req_info, (), status=500),
+            _ok_ws(),
+            aiohttp.ClientResponseError(req_info, (), status=500),
+            aiohttp.ClientResponseError(req_info, (), status=502),
+        ]
+    )
+    cloud3 = NarwalCloudClient(s3, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud3.access_token = "tok"
+    cloud3.get_websocket_url = AsyncMock(return_value="wss://ws-new.example/ws")  # type: ignore[method-assign]
+    ws3 = NarwalJ1WebSocketClient(s3, cloud3, device)  # type: ignore[arg-type]
+    ws3._ws_url = "wss://ws-old.example/ws"
+    await ws3.connect()
+    await ws3.disconnect()
+
+    ws3._ws_url = "wss://ws-old2.example/ws"
+    with pytest.raises(NarwalConnectionError):
+        await ws3.connect()
+
+    # 4. Fresh URL fails with 500 or ClientError -> NarwalConnectionError
+    s4 = _SequenceSession(
+        [
+            aiohttp.ClientResponseError(req_info, (), status=500),
+            aiohttp.ClientError("net down"),
+        ]
+    )
+    cloud4 = NarwalCloudClient(s4, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud4.access_token = "tok"
+    cloud4.get_websocket_url = AsyncMock(return_value="wss://ws-fresh.example/ws")  # type: ignore[method-assign]
+    ws4 = NarwalJ1WebSocketClient(s4, cloud4, device)  # type: ignore[arg-type]
+    with pytest.raises(NarwalConnectionError):
+        await ws4.connect()
+    with pytest.raises(NarwalConnectionError):
+        await ws4.connect()
+
+    # 5. Cached URL fails with ClientError -> refreshes URL and succeeds
+    s5 = _SequenceSession([aiohttp.ClientError("stale host"), _ok_ws()])
+    cloud5 = NarwalCloudClient(s5, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud5.access_token = "tok"
+    cloud5.get_websocket_url = AsyncMock(return_value="wss://ws-recovered.example/ws")  # type: ignore[method-assign]
+    ws5 = NarwalJ1WebSocketClient(s5, cloud5, device)  # type: ignore[arg-type]
+    ws5._ws_url = "wss://ws-stale.example/ws"
+    await ws5.connect()
+    assert s5.urls == ["wss://ws-stale.example/ws", "wss://ws-recovered.example/ws"]
+    await ws5.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_error_frame_close_failure_send_error_and_poll_fallbacks():
+    from pynarwalrobot import NarwalConnectionError
+
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+
+    class _ErrorFrameWS(_FakeWS):
+        def exception(self) -> Exception:
+            return RuntimeError("ws frame error")
+
+        async def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    err_ws = _ErrorFrameWS(lambda _req: None)
+    session = _FakeSession(err_ws)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+    cloud.get_websocket_url = AsyncMock(return_value="wss://ws.example/ws")  # type: ignore[method-assign]
+
+    def bad_on_message(_msg: dict[str, Any]) -> None:
+        raise RuntimeError("bad on_message")
+
+    ws = NarwalJ1WebSocketClient(
+        session,  # type: ignore[arg-type]
+        cloud,
+        device,
+        on_message=bad_on_message,
+    )
+    await ws.connect()
+
+    # on_message callback exception is isolated
+    await err_ws.push({"machine_id": "11-04-fa-1f", "service": SVC_LOCATE, "result": {}})
+    await asyncio.sleep(0.02)
+    assert ws.connected
+
+    # ERROR frame exits receive loop, fails pending future, and tolerates close() error
+    pending_task = asyncio.create_task(ws.send_command("/pita/hang", {}, timeout=5.0))
+    await asyncio.sleep(0.02)
+    await err_ws._queue.put(_FakeWSMsg(aiohttp.WSMsgType.ERROR))
+    with pytest.raises(NarwalConnectionError):
+        await pending_task
+    await asyncio.sleep(0.02)
+    assert not ws.connected
+
+    # CLOSED frame also exits receive loop cleanly
+    closed_ws = _FakeWS(lambda _req: None)
+    ws_closed = NarwalJ1WebSocketClient(_FakeSession(closed_ws), cloud, device)  # type: ignore[arg-type]
+    await ws_closed.connect()
+    await closed_ws._queue.put(_FakeWSMsg(aiohttp.WSMsgType.CLOSED))
+    await asyncio.sleep(0.02)
+    assert not ws_closed.connected
+
+    # send_str raising ClientError wraps into NarwalConnectionError
+    class _SendFailWS(_FakeWS):
+        async def send_str(self, data: str) -> None:
+            raise aiohttp.ClientError("broken pipe")
+
+    fail_ws = _SendFailWS(lambda _req: None)
+    ws_send_fail = NarwalJ1WebSocketClient(_FakeSession(fail_ws), cloud, device)  # type: ignore[arg-type]
+    await ws_send_fail.connect()
+    with pytest.raises(NarwalConnectionError):
+        await ws_send_fail.locate()
+    await ws_send_fail.disconnect()
+
+    # poll_status fallbacks when send_command is mocked directly
+    ws_mocked = NarwalJ1WebSocketClient(session, cloud, device)  # type: ignore[arg-type]
+    ws_mocked.send_command = AsyncMock(  # type: ignore[method-assign]
+        return_value={"code": 0, "result": {"robot_status": 100, "battery_per": 85}}
+    )
+    st = await ws_mocked.poll_status()
+    assert st.battery_per == 85
+
+    ws_mocked.send_command = AsyncMock(return_value={"code": 0, "result": None})  # type: ignore[method-assign]
+    st2 = await ws_mocked.poll_status()
+    assert st2.battery_per == 85
+
+    ws_mocked.latest_state = None
+    with pytest.raises(NarwalCommandError):
+        await ws_mocked.poll_status()
+
+
+@pytest.mark.asyncio
+async def test_start_clean_scheme_priority_and_cloud_error_fallback():
+    from pynarwalrobot import NarwalConnectionError
+
+    fake_ws = _FakeWS(
+        lambda req: {
+            "request_id": req["request_id"],
+            "machine_id": req["machine_id"],
+            "service": req["service"],
+            "code": 0,
+            "result": {},
+        }
+    )
+    session = _FakeSession(fake_ws)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+    cloud.get_websocket_url = AsyncMock(return_value="wss://ws.example/ws")  # type: ignore[method-assign]
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+    ws = NarwalJ1WebSocketClient(session, cloud, device)  # type: ignore[arg-type]
+    await ws.connect()
+
+    # 1. Default scheme (non-current) with empty humidity defaults floor_type to [0, 0]
+    ws.latest_state = NarwalRobotState.from_payload({"robot_status": 100, "clean_mode": 3})
+    cloud.get_clean_schemes = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            NarwalCleanScheme(
+                scheme_id="m_def",
+                name="Default Mop",
+                clean_mode=CLEAN_MODE_MOP,
+                clean_order=[7, 8],
+                humidity=[],
+                is_default=True,
+                is_current=False,
+            )
+        ]
+    )
+    await ws.start_clean()
+    assert fake_ws.sent[-1]["params"] == {
+        "cmd": CMD_PAUSE_RESUME_OR_START_PLAN,
+        "clean_order": [7, 8],
+        "floor_type": [0, 0],
+    }
+
+    # 2. First non-empty scheme when neither current nor default is flagged
+    cloud.get_clean_schemes = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            NarwalCleanScheme(
+                scheme_id="m_any",
+                name="Any Mop",
+                clean_mode=CLEAN_MODE_MOP,
+                clean_order=[9],
+                humidity=[2],
+                is_default=False,
+                is_current=False,
+            )
+        ]
+    )
+    await ws.start_clean()
+    assert fake_ws.sent[-1]["params"] == {
+        "cmd": CMD_PAUSE_RESUME_OR_START_PLAN,
+        "clean_order": [9],
+        "floor_type": [2],
+    }
+
+    # 3. Cloud error during get_clean_schemes falls back to latest_state clean_order
+    cloud.get_clean_schemes = AsyncMock(side_effect=NarwalConnectionError("timeout"))  # type: ignore[method-assign]
+    ws.latest_state = NarwalRobotState.from_payload(
+        {"robot_status": 100, "clean_mode": 3, "clean_order": [1, 3], "humidity": []}
+    )
+    await ws.start_clean()
+    assert fake_ws.sent[-1]["params"] == {
+        "cmd": CMD_PAUSE_RESUME_OR_START_PLAN,
+        "clean_order": [1, 3],
+        "floor_type": [0, 0],
+    }
+
+    await ws.disconnect()
