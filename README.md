@@ -3,6 +3,7 @@
 [![PyPI][pypi-shield]][pypi]
 [![Python Versions][python-shield]][pypi]
 [![Tests][tests-shield]][tests]
+[![Coverage][coverage-shield]][coverage]
 [![GitHub Release][releases-shield]][releases]
 [![License][license-shield]][license]
 [![Maintainer][maintainer-shield]][maintainer]
@@ -77,6 +78,8 @@ Releases are published automatically via GitHub Actions using **PyPI Trusted Pub
 [python-shield]: https://img.shields.io/pypi/pyversions/pynarwalrobot?style=flat-square
 [tests-shield]: https://img.shields.io/github/actions/workflow/status/daxingplay/pynarwalrobot/run_test.yaml?branch=main&label=tests&style=flat-square
 [tests]: https://github.com/daxingplay/pynarwalrobot/actions/workflows/run_test.yaml
+[coverage-shield]: https://img.shields.io/coverallsCoverage/github/daxingplay/pynarwalrobot?style=flat-square
+[coverage]: https://coveralls.io/github/daxingplay/pynarwalrobot?branch=main
 [releases-shield]: https://img.shields.io/github/v/release/daxingplay/pynarwalrobot?style=flat-square
 [releases]: https://github.com/daxingplay/pynarwalrobot/releases
 [license-shield]: https://img.shields.io/github/license/daxingplay/pynarwalrobot?style=flat-square

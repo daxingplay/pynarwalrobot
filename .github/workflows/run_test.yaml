@@ -43,4 +43,26 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: 'poetry'
       - run: poetry install
-      - run: poetry run pytest --cov
+      - name: Run tests with coverage
+        run: |
+          poetry run pytest --cov
+          poetry run coverage lcov
+      - name: Upload Coverage Results
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.github_token }}
+          path-to-lcov: coverage.lcov
+          parallel: true
+          flag-name: py${{ matrix.python-version }}
+
+  finish:
+    name: Finish coverage
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close parallel Coveralls build
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.github_token }}
+          parallel-finished: true
