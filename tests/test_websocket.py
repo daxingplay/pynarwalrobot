@@ -672,6 +672,68 @@ async def test_poll_status_preserves_newer_push_and_ignores_rejected_frames():
 
 
 @pytest.mark.asyncio
+async def test_push_before_serviceless_poll_reply_returns_full_reply():
+    class _PushBeforeServicelessReplyWS(_FakeWS):
+        def __init__(self) -> None:
+            super().__init__(lambda _req: None)
+
+        async def send_str(self, data: str) -> None:
+            decoded = aes_ecb_decode_json(data)
+            self.sent.append(decoded)
+            push = {
+                "machine_id": decoded["machine_id"],
+                "service": SVC_INFO_PUSH,
+                "result": {"battery_per": 40},
+            }
+            # Matching request_id reply omitting "service"
+            reply = {
+                "request_id": decoded["request_id"],
+                "machine_id": decoded["machine_id"],
+                "code": 0,
+                "result": {"robot_status": 300, "battery_per": 39},
+            }
+            await self._queue.put(
+                _FakeWSMsg(
+                    aiohttp.WSMsgType.TEXT,
+                    aes_ecb_encode(json.dumps(push, separators=(",", ":"))),
+                )
+            )
+            await self._queue.put(
+                _FakeWSMsg(
+                    aiohttp.WSMsgType.TEXT,
+                    aes_ecb_encode(json.dumps(reply, separators=(",", ":"))),
+                )
+            )
+
+    fake_ws = _PushBeforeServicelessReplyWS()
+    fake_session = _FakeSession(fake_ws)
+    cloud = NarwalCloudClient(fake_session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+    cloud.get_websocket_url = AsyncMock(return_value="wss://ws.zhinengtuodi.com/app_websocket")  # type: ignore[method-assign]
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+    pushed: list[NarwalRobotState] = []
+    ws = NarwalJ1WebSocketClient(
+        fake_session,  # type: ignore[arg-type]
+        cloud,
+        device,
+        on_state=pushed.append,
+    )
+    await ws.connect()
+
+    state = await ws.poll_status()
+    assert len(pushed) == 1
+    assert pushed[0].battery_per == 40
+    assert state.robot_status == 300
+    assert state.battery_per == 39
+    assert ws.latest_state is not None
+    assert ws.latest_state.robot_status == 300
+    assert ws.latest_state.battery_per == 39
+    assert len(ws._pending_services) == 0
+
+    await ws.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_command_cleans_up_pending_during_send_and_wait():
     send_started = asyncio.Event()
     allow_send = asyncio.Event()
