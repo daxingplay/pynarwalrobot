@@ -1,5 +1,12 @@
 # pynarwalrobot
 
+[![PyPI][pypi-shield]][pypi]
+[![Python Versions][python-shield]][pypi]
+[![Tests][tests-shield]][tests]
+[![GitHub Release][releases-shield]][releases]
+[![License][license-shield]][license]
+[![Maintainer][maintainer-shield]][maintainer]
+
 Async Python client library for controlling **Narwal (云鲸)** robot vacuums via Narwal's cloud REST API and encrypted J1 WebSocket protocol.
 
 Designed primarily to power the [home-assistant-narwal-robot](https://github.com/daxingplay/home-assistant-narwal-robot) Home Assistant integration.
@@ -64,3 +71,15 @@ Releases are published automatically via GitHub Actions using **PyPI Trusted Pub
    - Workflow: `publish.yaml`
    - Environment: `pypi`
 2. Bump `version` in `pyproject.toml`, push to `main`, and publish a GitHub Release with tag `v<version>` (e.g., `v0.1.0`).
+
+[pypi-shield]: https://img.shields.io/pypi/v/pynarwalrobot?style=flat-square
+[pypi]: https://pypi.org/project/pynarwalrobot/
+[python-shield]: https://img.shields.io/pypi/pyversions/pynarwalrobot?style=flat-square
+[tests-shield]: https://img.shields.io/github/actions/workflow/status/daxingplay/pynarwalrobot/run_test.yaml?branch=main&label=tests&style=flat-square
+[tests]: https://github.com/daxingplay/pynarwalrobot/actions/workflows/run_test.yaml
+[releases-shield]: https://img.shields.io/github/v/release/daxingplay/pynarwalrobot?style=flat-square
+[releases]: https://github.com/daxingplay/pynarwalrobot/releases
+[license-shield]: https://img.shields.io/github/license/daxingplay/pynarwalrobot?style=flat-square
+[license]: https://github.com/daxingplay/pynarwalrobot/blob/main/LICENSE
+[maintainer-shield]: https://img.shields.io/badge/maintainer-%40daxingplay-blue.svg?style=flat-square
+[maintainer]: https://github.com/daxingplay
