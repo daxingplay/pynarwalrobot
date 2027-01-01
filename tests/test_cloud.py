@@ -386,3 +386,59 @@ async def test_concurrent_initial_login_and_refresh_deduplicated():
     assert res2 == {"ok": True}
     assert counts["login"] == 1
     assert counts["refresh"] == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_http_200_wraps_as_connection_error_and_falls_back():
+    import json
+
+    class _HtmlResp(_FakeResp):
+        def __init__(self, body: str) -> None:
+            super().__init__(None, status=200)
+            self._body = body
+
+        async def json(self, content_type: str | None = None) -> Any:
+            return json.loads(self._body)
+
+    html_body = "<html><body>SECRET-GATEWAY-ERROR</body></html>"
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
+        if url.endswith(PATH_LOGIN_PHONE_PW):
+            return _HtmlResp(html_body)
+        if url.endswith(PATH_DEVICE_LIST):
+            return _FakeResp(
+                {
+                    "code": 0,
+                    "result": {
+                        "deviceInfoList": [
+                            {
+                                "deviceId": "11-04-fa-1f",
+                                "productId": "p1",
+                                "deviceName": "Narwal J1",
+                                "version": "v4.2.0",
+                            }
+                        ],
+                        "productInfoList": [{"productId": "p1", "productModel": "J1"}],
+                    },
+                }
+            )
+        if url.endswith(PATH_ROBOT_LIST) or url.endswith(PATH_ROBOT_INFO):
+            return _HtmlResp(html_body)
+        raise AssertionError(url)
+
+    session = _FakeSession(handler)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+
+    # Malformed JSON on login raises NarwalConnectionError with endpoint context and no body leak
+    with pytest.raises(NarwalConnectionError) as exc_info:
+        await cloud.login()
+    assert PATH_LOGIN_PHONE_PW in str(exc_info.value)
+    assert "SECRET-GATEWAY-ERROR" not in str(exc_info.value)
+
+    # Malformed JSON on optional legacy lookups falls back cleanly to modern device data
+    cloud.access_token = "tok"
+    devices = await cloud.get_devices()
+    assert len(devices) == 1
+    assert devices[0].device_id == "11-04-fa-1f"
+    assert devices[0].name == "Narwal J1"
+    assert devices[0].firmware_version == "v4.2.0"

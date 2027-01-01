@@ -578,3 +578,173 @@ async def test_receive_loop_exit_closes_ws_and_refreshes_url_on_reconnect():
         "wss://ws2.zhinengtuodi.com/app_websocket",
     ]
     await ws.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_poll_status_preserves_newer_push_and_ignores_rejected_frames():
+    class _RacyPushWS(_FakeWS):
+        def __init__(self) -> None:
+            super().__init__(lambda _req: None)
+            self.poll_count = 0
+
+        async def send_str(self, data: str) -> None:
+            decoded = aes_ecb_decode_json(data)
+            self.sent.append(decoded)
+            self.poll_count += 1
+            if self.poll_count == 1:
+                # Queue /pita/info/all reply (status=100) immediately followed by push (status=300)
+                reply = {
+                    "request_id": decoded["request_id"],
+                    "machine_id": decoded["machine_id"],
+                    "service": SVC_INFO_ALL,
+                    "code": 0,
+                    "result": {
+                        "robot_status": 100,
+                        "clean_mode": 3,
+                        "battery_per": 100,
+                        "station_contact": True,
+                    },
+                }
+                push = {
+                    "machine_id": decoded["machine_id"],
+                    "service": SVC_INFO_PUSH,
+                    "result": {"robot_status": 300, "battery_per": 99},
+                }
+                await self._queue.put(
+                    _FakeWSMsg(
+                        aiohttp.WSMsgType.TEXT,
+                        aes_ecb_encode(json.dumps(reply, separators=(",", ":"))),
+                    )
+                )
+                await self._queue.put(
+                    _FakeWSMsg(
+                        aiohttp.WSMsgType.TEXT,
+                        aes_ecb_encode(json.dumps(push, separators=(",", ":"))),
+                    )
+                )
+            else:
+                # Rejected frame (code=7) must NOT mutate latest_state
+                rejected = {
+                    "request_id": decoded["request_id"],
+                    "machine_id": decoded["machine_id"],
+                    "service": SVC_INFO_ALL,
+                    "code": 7,
+                    "result": {"robot_status": 601},
+                }
+                await self._queue.put(
+                    _FakeWSMsg(
+                        aiohttp.WSMsgType.TEXT,
+                        aes_ecb_encode(json.dumps(rejected, separators=(",", ":"))),
+                    )
+                )
+
+    fake_ws = _RacyPushWS()
+    fake_session = _FakeSession(fake_ws)
+    cloud = NarwalCloudClient(fake_session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+    cloud.get_websocket_url = AsyncMock(return_value="wss://ws.zhinengtuodi.com/app_websocket")  # type: ignore[method-assign]
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+    pushed: list[NarwalRobotState] = []
+    ws = NarwalJ1WebSocketClient(
+        fake_session,  # type: ignore[arg-type]
+        cloud,
+        device,
+        on_state=pushed.append,
+    )
+    await ws.connect()
+
+    # First poll: queued push (300) supersedes reply (100) before poll_status resumes
+    state = await ws.poll_status()
+    assert len(pushed) == 1
+    assert pushed[0].robot_status == 300
+    assert state.robot_status == 300
+    assert state.station_contact is True
+    assert ws.latest_state is not None
+    assert ws.latest_state.robot_status == 300
+
+    # Second poll: rejected frame (code=7, robot_status=601) raises and does not mutate latest_state
+    with pytest.raises(NarwalCommandError):
+        await ws.poll_status()
+    assert ws.latest_state.robot_status == 300
+    assert len(pushed) == 1
+
+    await ws.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_command_cleans_up_pending_during_send_and_wait():
+    send_started = asyncio.Event()
+    allow_send = asyncio.Event()
+
+    class _ControllableWS(_FakeWS):
+        def __init__(self) -> None:
+            super().__init__(lambda _req: None)
+            self.block_send = False
+
+        async def send_str(self, data: str) -> None:
+            decoded = aes_ecb_decode_json(data)
+            self.sent.append(decoded)
+            if self.block_send:
+                send_started.set()
+                await allow_send.wait()
+                return
+            if decoded["service"] == SVC_LOCATE:
+                resp = {
+                    "request_id": decoded["request_id"],
+                    "machine_id": decoded["machine_id"],
+                    "service": SVC_LOCATE,
+                    "code": 0,
+                    "result": {},
+                }
+                await self._queue.put(
+                    _FakeWSMsg(
+                        aiohttp.WSMsgType.TEXT,
+                        aes_ecb_encode(json.dumps(resp, separators=(",", ":"))),
+                    )
+                )
+
+    fake_ws = _ControllableWS()
+    fake_session = _FakeSession(fake_ws)
+    cloud = NarwalCloudClient(fake_session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "tok"
+    cloud.get_websocket_url = AsyncMock(return_value="wss://ws.zhinengtuodi.com/app_websocket")  # type: ignore[method-assign]
+    device = NarwalDevice(device_id="11-04-fa-1f", robot_id="rid-1", name="narwal")
+    ws = NarwalJ1WebSocketClient(fake_session, cloud, device)  # type: ignore[arg-type]
+    await ws.connect()
+
+    # Start an active background command that will stay pending while another is cancelled
+    keep_alive_task = asyncio.create_task(ws.send_command("/pita/keep", {}, timeout=5.0))
+    await asyncio.sleep(0)
+    assert len(ws._pending) == 1
+
+    # 1. Cancel during wait_for
+    wait_task = asyncio.create_task(ws.poll_status(timeout=5.0))
+    await asyncio.sleep(0)
+    assert len(ws._pending) == 2
+    wait_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wait_task
+    assert len(ws._pending) == 1
+
+    # 2. Cancel during send_str
+    fake_ws.block_send = True
+    send_task = asyncio.create_task(ws.poll_status(timeout=5.0))
+    await send_started.wait()
+    assert len(ws._pending) == 2
+    send_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await send_task
+    assert len(ws._pending) == 1
+
+    # Clean up keep_alive_task and verify normal commands still work
+    fake_ws.block_send = False
+    keep_alive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await keep_alive_task
+    assert len(ws._pending) == 0
+
+    resp = await ws.locate()
+    assert resp["code"] == 0
+    assert len(ws._pending) == 0
+
+    await ws.disconnect()

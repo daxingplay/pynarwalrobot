@@ -65,6 +65,7 @@ class NarwalJ1WebSocketClient:
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._connect_lock = asyncio.Lock()
         self.latest_state: NarwalRobotState | None = None
+        self._state_seq = 0
 
     @property
     def connected(self) -> bool:
@@ -253,9 +254,11 @@ class NarwalJ1WebSocketClient:
         service = payload.get("service")
         result = payload.get("result")
         request_id = payload.get("request_id")
+        code = payload.get("code")
         is_solicited = isinstance(request_id, str) and request_id in self._pending
+        is_ok = code is None or code == 0
 
-        if service in (SVC_INFO_ALL, SVC_INFO_PUSH) and isinstance(result, dict):
+        if is_ok and service in (SVC_INFO_ALL, SVC_INFO_PUSH) and isinstance(result, dict):
             if service == SVC_INFO_PUSH and self.latest_state is not None:
                 merged_result = {**self.latest_state.raw, **result}
             else:
@@ -266,6 +269,7 @@ class NarwalJ1WebSocketClient:
                 _LOGGER.warning("Failed to parse Narwal robot state payload: %s", err)
             else:
                 self.latest_state = state
+                self._state_seq += 1
                 if self._on_state is not None and not is_solicited:
                     try:
                         self._on_state(state)
@@ -304,11 +308,11 @@ class NarwalJ1WebSocketClient:
             await self._ws.send_str(encoded)
             response = await asyncio.wait_for(fut, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as err:
-            self._pending.pop(req_id, None)
             raise NarwalCommandError(f"Command {service} timed out after {timeout}s") from err
         except (aiohttp.ClientError, NarwalConnectionError) as err:
-            self._pending.pop(req_id, None)
             raise NarwalConnectionError(f"Failed to send {service}: {err}") from err
+        finally:
+            self._pending.pop(req_id, None)
 
         code = response.get("code")
         if code is not None and code != 0:
@@ -317,11 +321,15 @@ class NarwalJ1WebSocketClient:
 
     async def poll_status(self, *, timeout: float = 15.0) -> NarwalRobotState:
         """Request full J1 robot status via /pita/info/all."""
+        seq_before = self._state_seq
         resp = await self.send_command(SVC_INFO_ALL, {}, timeout=timeout)
+        if self._state_seq > seq_before and self.latest_state is not None:
+            return self.latest_state
         result = resp.get("result")
         if isinstance(result, dict):
             state = NarwalRobotState.from_payload(result)
             self.latest_state = state
+            self._state_seq += 1
             return state
         if self.latest_state is not None:
             return self.latest_state

@@ -140,7 +140,10 @@ class NarwalCloudClient:
                     raise NarwalAuthError(f"HTTP {resp.status} for {path}")
                 if resp.status != 200:
                     raise NarwalConnectionError(f"HTTP {resp.status} for {path}")
-                data = await resp.json(content_type=None)
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError as err:
+                    raise NarwalConnectionError(f"Invalid JSON response for {path}") from err
         except aiohttp.ClientError as err:
             raise NarwalConnectionError(f"Request failed for {path}: {err}") from err
         except (TimeoutError, asyncio.TimeoutError) as err:
