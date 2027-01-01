@@ -38,9 +38,24 @@ def test_aes_ecb_decode_json_and_errors():
     encoded = aes_ecb_encode(json.dumps(payload, separators=(",", ":")))
     assert aes_ecb_decode_json(encoded) == payload
 
+    # Interior NUL bytes should be preserved; only trailing zero padding is stripped
+    with_interior_nul = aes_ecb_encode("a\x00b")
+    assert aes_ecb_decode(with_interior_nul) == "a\x00b"
+
+    # Invalid base64, invalid block length, invalid UTF-8, and invalid JSON raise NarwalError
+    with pytest.raises(NarwalError):
+        aes_ecb_decode("not-valid-base64!!!")
+
+    with pytest.raises(NarwalError):
+        aes_ecb_decode("YWJj")  # 3 bytes, not a multiple of 16
+
     list_encoded = aes_ecb_encode("[1, 2, 3]")
     with pytest.raises(NarwalError):
         aes_ecb_decode_json(list_encoded)
+
+    not_json_encoded = aes_ecb_encode("not json at all")
+    with pytest.raises(NarwalError):
+        aes_ecb_decode_json(not_json_encoded)
 
 
 def test_normalize_robot_version():
@@ -108,3 +123,25 @@ def test_robot_state_parsing():
     err_state = NarwalRobotState.from_payload({"robot_status": 100, "error_code": 3018})
     assert err_state.status_name == "idle"
     assert err_state.error_name == "clean_water_tank_check"
+
+    # Malformed numeric fields should not raise ValueError/TypeError
+    malformed = NarwalRobotState.from_payload(
+        {
+            "robot_status": "bad",
+            "battery_per": "nan",
+            "clean_mode": {"unexpected": True},
+            "error_code": "oops",
+            "working_progress": "fifty",
+            "cleaned_area": True,
+            "duration": "long",
+            "volume": "loud",
+        }
+    )
+    assert malformed.robot_status == 0
+    assert malformed.battery_per is None
+    assert malformed.clean_mode is None
+    assert malformed.error_code == 0
+    assert malformed.working_progress is None
+    assert malformed.cleaned_area is None
+    assert malformed.duration is None
+    assert malformed.volume is None

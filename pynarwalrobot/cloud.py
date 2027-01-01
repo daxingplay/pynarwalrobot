@@ -33,6 +33,22 @@ from .models import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_AUTH_ERROR_CODES = frozenset({401, 130105, 130109})
+
+
+def _is_response_ok(path: str, data: dict[str, Any]) -> bool:
+    """Evaluate response status indicators with proper precedence."""
+    err_code = data.get("err_code")
+    if err_code is not None:
+        return err_code in (0, 20000)
+    code = data.get("code")
+    success = data.get("success")
+    if code is not None:
+        return code == 0 and success is not False
+    if success is not None:
+        return success is True
+    status_code = data.get("status")
+    return status_code == 0 or (path.startswith("/robot/") and status_code == 400)
 
 
 class NarwalCloudClient:
@@ -74,8 +90,11 @@ class NarwalCloudClient:
         allow_error_response: bool = False,
     ) -> dict[str, Any]:
         if authenticated and not self.access_token:
-            await self.login()
+            async with self._auth_lock:
+                if not self.access_token:
+                    await self._login_unlocked()
 
+        used_token = self.access_token if authenticated else None
         is_mainland = self.region == "cn"
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -91,8 +110,8 @@ class NarwalCloudClient:
             "app_type": "normal",
             "platform": "android",
         }
-        if authenticated and self.access_token:
-            headers["Auth-Token"] = self.access_token
+        if authenticated and used_token:
+            headers["Auth-Token"] = used_token
         if self.user_uuid:
             headers["UUID"] = self.user_uuid
 
@@ -106,17 +125,19 @@ class NarwalCloudClient:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
-                if resp.status == 401 and authenticated and retry_auth:
-                    await self.refresh_or_relogin()
-                    return await self._request(
-                        method,
-                        path,
-                        json_body=json_body,
-                        params=params,
-                        authenticated=authenticated,
-                        retry_auth=False,
-                        allow_error_response=allow_error_response,
-                    )
+                if resp.status in (401, 403):
+                    if authenticated and retry_auth:
+                        await self.refresh_or_relogin(failed_token=used_token)
+                        return await self._request(
+                            method,
+                            path,
+                            json_body=json_body,
+                            params=params,
+                            authenticated=authenticated,
+                            retry_auth=False,
+                            allow_error_response=allow_error_response,
+                        )
+                    raise NarwalAuthError(f"HTTP {resp.status} for {path}")
                 if resp.status != 200:
                     raise NarwalConnectionError(f"HTTP {resp.status} for {path}")
                 data = await resp.json(content_type=None)
@@ -131,117 +152,115 @@ class NarwalCloudClient:
         status_code = data.get("status")
         code = data.get("code")
         err_code = data.get("err_code")
-        success = data.get("success")
         msg = str(data.get("msg") or data.get("message") or data.get("errorMsg") or "")
-        # Legacy /robot/* endpoints report status=400 or err_code=20000 on success.
-        ok = (
-            code in (0, 400)
-            or status_code in (0, 400)
-            or err_code in (0, 20000)
-            or success is True
-        )
-        if not ok:
-            if (
-                authenticated
-                and retry_auth
-                and (err_code in (401, 130105, 130109) or "token" in msg.lower())
-            ):
-                await self.refresh_or_relogin()
-                return await self._request(
-                    method,
-                    path,
-                    json_body=json_body,
-                    params=params,
-                    authenticated=authenticated,
-                    retry_auth=False,
-                    allow_error_response=allow_error_response,
+        if not _is_response_ok(path, data):
+            is_auth_error = (
+                err_code in _AUTH_ERROR_CODES or code in _AUTH_ERROR_CODES or "token" in msg.lower()
+            )
+            if authenticated and is_auth_error:
+                if retry_auth:
+                    await self.refresh_or_relogin(failed_token=used_token)
+                    return await self._request(
+                        method,
+                        path,
+                        json_body=json_body,
+                        params=params,
+                        authenticated=authenticated,
+                        retry_auth=False,
+                        allow_error_response=allow_error_response,
+                    )
+                raise NarwalAuthError(
+                    f"Authentication failed on {path} ({err_code or code or status_code}): {msg}"
                 )
             if allow_error_response:
                 return data
             if path in (PATH_LOGIN_PHONE_PW, PATH_LOGIN_EMAIL_PW):
-                raise NarwalAuthError(
-                    f"Login failed ({err_code or code or status_code}): {msg}"
-                )
-            raise NarwalError(
-                f"API error on {path} ({err_code or code or status_code}): {msg}"
-            )
+                raise NarwalAuthError(f"Login failed ({err_code or code or status_code}): {msg}")
+            raise NarwalError(f"API error on {path} ({err_code or code or status_code}): {msg}")
 
         return data
+
+    async def _login_unlocked(self) -> str:
+        """Execute login request; caller must hold self._auth_lock."""
+        if self.mobile and self.password:
+            payload: dict[str, Any] = {
+                "area_code": self.area_code,
+                "mobile": self.mobile,
+                "password": self.password,
+                "last_login_system": 3,
+                "last_login_app_version": self.app_version,
+                "terminal_system_name": "Android",
+                "terminal_system_language": "zh_CN",
+                "app_version": self.app_version,
+                "app_language": "zh_CN",
+                "source": 1,
+                "user_agent": "",
+            }
+            data = await self._request(
+                "POST",
+                PATH_LOGIN_PHONE_PW,
+                json_body=payload,
+                authenticated=False,
+                retry_auth=False,
+            )
+        elif self.email and self.password:
+            payload = {
+                "email": self.email,
+                "password": self.password,
+            }
+            data = await self._request(
+                "POST",
+                PATH_LOGIN_EMAIL_PW,
+                json_body=payload,
+                authenticated=False,
+                retry_auth=False,
+            )
+        else:
+            raise NarwalAuthError("Phone/email and password are required")
+
+        result = data.get("result") or data.get("data") or {}
+        token = result.get("token") or result.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise NarwalAuthError("Login succeeded but no token was returned")
+        self.access_token = token
+        self.refresh_token = result.get("refresh_token") or result.get("refreshToken")
+        self.user_uuid = result.get("uuid")
+        return token
 
     async def login(self) -> str:
         """Authenticate using phone+password or email+password and store tokens."""
         async with self._auth_lock:
-            if self.mobile and self.password:
-                payload: dict[str, Any] = {
-                    "area_code": self.area_code,
-                    "mobile": self.mobile,
-                    "password": self.password,
-                    "last_login_system": 3,
-                    "last_login_app_version": self.app_version,
-                    "terminal_system_name": "Android",
-                    "terminal_system_language": "zh_CN",
-                    "app_version": self.app_version,
-                    "app_language": "zh_CN",
-                    "source": 1,
-                    "user_agent": "",
-                }
-                data = await self._request(
-                    "POST",
-                    PATH_LOGIN_PHONE_PW,
-                    json_body=payload,
-                    authenticated=False,
-                    retry_auth=False,
-                )
-            elif self.email and self.password:
-                payload = {
-                    "email": self.email,
-                    "password": self.password,
-                }
-                data = await self._request(
-                    "POST",
-                    PATH_LOGIN_EMAIL_PW,
-                    json_body=payload,
-                    authenticated=False,
-                    retry_auth=False,
-                )
-            else:
-                raise NarwalAuthError("Phone/email and password are required")
+            return await self._login_unlocked()
 
-            result = data.get("result") or data.get("data") or {}
-            token = result.get("token") or result.get("access_token")
-            if not isinstance(token, str) or not token:
-                raise NarwalAuthError("Login succeeded but no token was returned")
-            self.access_token = token
-            self.refresh_token = result.get("refresh_token") or result.get("refreshToken")
-            self.user_uuid = result.get("uuid")
-            return token
-
-    async def refresh_or_relogin(self) -> str:
+    async def refresh_or_relogin(self, *, failed_token: str | None = None) -> str:
         """Attempt token refresh first; fall back to full login."""
-        if self.refresh_token:
-            try:
-                data = await self._request(
-                    "POST",
-                    PATH_TOKEN_REFRESH,
-                    json_body={"refreshToken": self.refresh_token},
-                    authenticated=False,
-                    retry_auth=False,
-                )
-                result = data.get("result") or data.get("data") or {}
-                token = (
-                    result.get("token")
-                    or result.get("accessToken")
-                    or result.get("access_token")
-                )
-                if isinstance(token, str) and token:
-                    self.access_token = token
-                    new_rt = result.get("refreshToken") or result.get("refresh_token")
-                    if isinstance(new_rt, str) and new_rt:
-                        self.refresh_token = new_rt
-                    return token
-            except NarwalError as err:
-                _LOGGER.debug("Token refresh failed, falling back to full login: %s", err)
-        return await self.login()
+        async with self._auth_lock:
+            if failed_token is not None and self.access_token and self.access_token != failed_token:
+                return self.access_token
+            if self.refresh_token:
+                try:
+                    data = await self._request(
+                        "POST",
+                        PATH_TOKEN_REFRESH,
+                        json_body={"refreshToken": self.refresh_token},
+                        authenticated=False,
+                        retry_auth=False,
+                    )
+                    result = data.get("result") or data.get("data") or {}
+                    token = (
+                        result.get("token")
+                        or result.get("accessToken")
+                        or result.get("access_token")
+                    )
+                    if isinstance(token, str) and token:
+                        self.access_token = token
+                        new_rt = result.get("refreshToken") or result.get("refresh_token")
+                        if isinstance(new_rt, str) and new_rt:
+                            self.refresh_token = new_rt
+                        return token
+                except NarwalError as err:
+                    _LOGGER.debug("Token refresh failed, falling back to full login: %s", err)
+            return await self._login_unlocked()
 
     async def get_devices(self) -> list[NarwalDevice]:
         """Fetch and merge bound devices from Narwal cloud and legacy /robot/ metadata."""
@@ -288,13 +307,10 @@ class NarwalCloudClient:
             if legacy is None:
                 try:
                     legacy = (
-                        await self.get_legacy_robot_info(device_id, product_id=product_id)
-                        or None
+                        await self.get_legacy_robot_info(device_id, product_id=product_id) or None
                     )
                 except NarwalError as err:
-                    _LOGGER.debug(
-                        "Legacy /robot/info/ lookup skipped for %s: %s", device_id, err
-                    )
+                    _LOGGER.debug("Legacy /robot/info/ lookup skipped for %s: %s", device_id, err)
 
             if legacy:
                 merged["legacy_info"] = legacy
@@ -403,9 +419,7 @@ class NarwalCloudClient:
             return ws_url
         err_code = data.get("err_code") or data.get("code") or data.get("status")
         msg = str(data.get("msg") or data.get("message") or "")
-        raise NarwalError(
-            f"No websocket_url returned by {PATH_VERSION_CHECK} ({err_code}): {msg}"
-        )
+        raise NarwalError(f"No websocket_url returned by {PATH_VERSION_CHECK} ({err_code}): {msg}")
 
     async def get_clean_schemes(
         self,

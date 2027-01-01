@@ -92,7 +92,9 @@ async def test_refresh_and_relogin_on_401():
 
     def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
         if url.endswith(PATH_TOKEN_REFRESH):
-            return _FakeResp({"code": 0, "result": {"token": "refreshed-tok", "refreshToken": "rt2"}})
+            return _FakeResp(
+                {"code": 0, "result": {"token": "refreshed-tok", "refreshToken": "rt2"}}
+            )
         if url.endswith(PATH_DEVICE_LIST):
             attempts["devices"] += 1
             if attempts["devices"] == 1:
@@ -295,3 +297,92 @@ async def test_token_err_code_retry_and_refresh_fallback():
     assert cloud.access_token == "fresh-tok"
     assert cloud.user_uuid == "u1"
 
+
+@pytest.mark.asyncio
+async def test_legacy_status_400_does_not_mask_errors_and_token_expiry():
+    calls = {"map": 0}
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
+        if url.endswith(PATH_TOKEN_REFRESH):
+            return _FakeResp({"code": 0, "result": {"token": "refreshed-tok"}})
+        if url.endswith(PATH_ROBOT_MAP):
+            calls["map"] += 1
+            if calls["map"] == 1:
+                return _FakeResp({"status": 400, "err_code": 130105, "msg": "token expired"})
+            return _FakeResp({"status": 400, "err_code": 20000, "result": {"map_id": "m2"}})
+        if url.endswith(PATH_DEVICE_LIST):
+            return _FakeResp({"code": 400, "msg": "bad request"})
+        raise AssertionError(url)
+
+    session = _FakeSession(handler)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "old-tok"
+    cloud.refresh_token = "rt1"
+
+    # Legacy status=400 + err_code=130105 must trigger token refresh retry
+    res = await cloud.get_map_info("rid")
+    assert res == {"map_id": "m2"}
+    assert cloud.access_token == "refreshed-tok"
+
+    # Modern REST code=400 must raise NarwalError, not succeed
+    with pytest.raises(NarwalError):
+        await cloud.get_devices()
+
+
+@pytest.mark.asyncio
+async def test_persistent_auth_errors_raise_narwal_auth_error():
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
+        if url.endswith(PATH_TOKEN_REFRESH):
+            return _FakeResp({"code": 0, "result": {"token": "still-bad"}})
+        if url.endswith(PATH_DEVICE_LIST):
+            return _FakeResp({}, status=401)
+        if url.endswith(PATH_ROBOT_MAP):
+            return _FakeResp({"status": 400, "err_code": 130105, "msg": "token expired"})
+        raise AssertionError(url)
+
+    session = _FakeSession(handler)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+    cloud.access_token = "old"
+    cloud.refresh_token = "rt1"
+
+    with pytest.raises(NarwalAuthError):
+        await cloud.get_devices()
+
+    with pytest.raises(NarwalAuthError):
+        await cloud.get_map_info("rid")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_initial_login_and_refresh_deduplicated():
+    import asyncio
+
+    counts = {"login": 0, "refresh": 0, "map": 0}
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> _FakeResp:
+        if url.endswith(PATH_LOGIN_PHONE_PW):
+            counts["login"] += 1
+            return _FakeResp({"code": 0, "result": {"token": "tok-1", "refreshToken": "rt-1"}})
+        if url.endswith(PATH_TOKEN_REFRESH):
+            counts["refresh"] += 1
+            return _FakeResp({"code": 0, "result": {"token": "tok-2", "refreshToken": "rt-2"}})
+        if url.endswith(PATH_ROBOT_MAP):
+            counts["map"] += 1
+            auth = kwargs["headers"].get("Auth-Token")
+            if auth == "tok-1":
+                return _FakeResp({"status": 400, "err_code": 130105, "msg": "expired"})
+            return _FakeResp({"status": 400, "err_code": 20000, "result": {"ok": True}})
+        raise AssertionError(url)
+
+    session = _FakeSession(handler)
+    cloud = NarwalCloudClient(session, mobile="138", password="pw")  # type: ignore[arg-type]
+
+    # Two concurrent calls with no initial token should login only once,
+    # and when both hit 130105 on tok-1, refresh_or_relogin should refresh only once.
+    res1, res2 = await asyncio.gather(
+        cloud.get_map_info("rid"),
+        cloud.get_map_info("rid"),
+    )
+    assert res1 == {"ok": True}
+    assert res2 == {"ok": True}
+    assert counts["login"] == 1
+    assert counts["refresh"] == 1

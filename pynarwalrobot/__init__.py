@@ -47,7 +47,7 @@ from .models import (
 )
 from .websocket import NarwalJ1WebSocketClient
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AES_ECB_KEY",

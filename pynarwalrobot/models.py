@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -29,16 +30,40 @@ def normalize_robot_version(version: str) -> str:
     return cleaned.lstrip("vV") or "0.0.0"
 
 
+def _safe_int(value: Any) -> int | None:
+    """Coerce value to int, returning None for missing, bool, or non-numeric values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int_or(value: Any, default: int) -> int:
+    """Coerce value to int, falling back to default on missing or invalid values."""
+    parsed = _safe_int(value)
+    return default if parsed is None else parsed
+
+
+def _safe_float(value: Any) -> float | None:
+    """Coerce value to float, returning None for missing, bool, or non-numeric values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_int_csv(value: Any) -> list[int]:
     """Parse a comma-separated string, JSON array, or list of room/humidity ints."""
     if isinstance(value, list):
         result: list[int] = []
         for item in value:
             candidate = item["room_id"] if isinstance(item, dict) and "room_id" in item else item
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 result.append(int(candidate))
-            except (TypeError, ValueError):
-                pass
         return result
     if isinstance(value, str) and value.strip():
         stripped = value.strip()
@@ -51,10 +76,8 @@ def parse_int_csv(value: Any) -> list[int]:
         for part in stripped.split(","):
             part = part.strip()
             if part:
-                try:
+                with contextlib.suppress(ValueError):
                     out.append(int(part))
-                except ValueError:
-                    pass
         return out
     return []
 
@@ -161,26 +184,26 @@ class NarwalRobotState:
     def from_payload(cls, data: dict[str, Any]) -> NarwalRobotState:
         """Parse a /pita/info or /pita/info/all result dict."""
         return cls(
-            robot_status=int(data.get("robot_status") or 0),
-            work_status=data.get("work_status"),
-            battery_per=int(data["battery_per"]) if data.get("battery_per") is not None else None,
+            robot_status=_safe_int_or(data.get("robot_status"), 0),
+            work_status=_safe_int(data.get("work_status")),
+            battery_per=_safe_int(data.get("battery_per")),
             charge_status=data.get("charge_status"),
             station_contact=data.get("station_contact"),
-            clean_mode=int(data["clean_mode"]) if data.get("clean_mode") is not None else None,
+            clean_mode=_safe_int(data.get("clean_mode")),
             robot_mode=data.get("robot_mode"),
             mode_strength=data.get("mode_strength"),
-            working_progress=data.get("working_progress"),
-            cleaned_area=data.get("cleaned_area"),
-            duration=data.get("duration"),
+            working_progress=_safe_float(data.get("working_progress")),
+            cleaned_area=_safe_float(data.get("cleaned_area")),
+            duration=_safe_int(data.get("duration")),
             task_name=data.get("task_name"),
-            error_code=int(data.get("error_code") or 0),
-            dust_box=data.get("dust_box"),
-            clean_bucket=data.get("clean_bucket"),
-            slop_bucket=data.get("slop_bucket"),
-            flume_status=data.get("flume_status"),
-            ovf_status=data.get("ovf_status"),
-            volume=data.get("volume"),
-            language=data.get("language"),
+            error_code=_safe_int_or(data.get("error_code"), 0),
+            dust_box=_safe_int(data.get("dust_box")),
+            clean_bucket=_safe_int(data.get("clean_bucket")),
+            slop_bucket=_safe_int(data.get("slop_bucket")),
+            flume_status=_safe_int(data.get("flume_status")),
+            ovf_status=_safe_int(data.get("ovf_status")),
+            volume=_safe_int(data.get("volume")),
+            language=_safe_int(data.get("language")),
             childlock=data.get("childlock"),
             detergent=data.get("detergent"),
             silent=data.get("silent"),

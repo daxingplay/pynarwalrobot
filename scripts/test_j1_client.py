@@ -85,7 +85,8 @@ async def main() -> int:
         for i, d in enumerate(devices):
             print(
                 f"   [{i}] name={d.name!r} model={d.model!r} device_id={d.device_id} "
-                f"robot_id={d.robot_id} fw={d.firmware_version!r} inner_fw={d.inner_firmware_version!r}"
+                f"robot_id={d.robot_id} fw={d.firmware_version!r} "
+                f"inner_fw={d.inner_firmware_version!r}"
             )
         device = devices[0]
 
@@ -95,7 +96,8 @@ async def main() -> int:
             for s in schemes:
                 print(
                     f"   id={s.scheme_id} name={s.name!r} mode={s.clean_mode} "
-                    f"order={s.clean_order} humidity={s.humidity} current={s.is_current} default={s.is_default}"
+                    f"order={s.clean_order} humidity={s.humidity} "
+                    f"current={s.is_current} default={s.is_default}"
                 )
             return 0
 
@@ -141,11 +143,18 @@ async def main() -> int:
                 )
             elif args.action == "start":
                 rooms = [int(x) for x in args.rooms.split(",") if x.strip()] if args.rooms else None
-                hum = [int(x) for x in args.humidity.split(",") if x.strip()] if args.humidity else None
+                hum = (
+                    [int(x) for x in args.humidity.split(",") if x.strip()]
+                    if args.humidity
+                    else None
+                )
                 resp = await ws.start_clean(clean_order=rooms, floor_type=hum, quick=args.quick)
                 print("Start response:", json.dumps(resp, ensure_ascii=False))
             elif args.action == "pause":
-                print("Pause/Resume response:", json.dumps(await ws.pause_or_resume(), ensure_ascii=False))
+                print(
+                    "Pause/Resume response:",
+                    json.dumps(await ws.pause_or_resume(), ensure_ascii=False),
+                )
             elif args.action == "stop":
                 print("Stop response:", json.dumps(await ws.stop_clean(), ensure_ascii=False))
             elif args.action == "dock":
