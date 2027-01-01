@@ -63,8 +63,10 @@ class NarwalJ1WebSocketClient:
         self._ws_url: str | None = None
         self._recv_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_services: dict[str, str] = {}
         self._connect_lock = asyncio.Lock()
         self.latest_state: NarwalRobotState | None = None
+        self._state_seq = 0
 
     @property
     def connected(self) -> bool:
@@ -202,6 +204,7 @@ class NarwalJ1WebSocketClient:
             if not fut.done():
                 fut.set_exception(NarwalConnectionError("WebSocket closed"))
         self._pending.clear()
+        self._pending_services.clear()
 
     async def disconnect(self) -> None:
         """Close the WebSocket connection cleanly."""
@@ -238,6 +241,7 @@ class NarwalJ1WebSocketClient:
                 if not fut.done():
                     fut.set_exception(NarwalConnectionError("WebSocket disconnected"))
             self._pending.clear()
+            self._pending_services.clear()
 
     def _handle_raw_text(self, text: str) -> None:
         try:
@@ -253,10 +257,20 @@ class NarwalJ1WebSocketClient:
         service = payload.get("service")
         result = payload.get("result")
         request_id = payload.get("request_id")
+        code = payload.get("code")
         is_solicited = isinstance(request_id, str) and request_id in self._pending
+        effective_service = service
+        if is_solicited and not effective_service:
+            assert isinstance(request_id, str)
+            effective_service = self._pending_services.get(request_id)
+        is_ok = code is None or code == 0
 
-        if service in (SVC_INFO_ALL, SVC_INFO_PUSH) and isinstance(result, dict):
-            if service == SVC_INFO_PUSH and self.latest_state is not None:
+        if (
+            is_ok
+            and effective_service in (SVC_INFO_ALL, SVC_INFO_PUSH)
+            and isinstance(result, dict)
+        ):
+            if effective_service == SVC_INFO_PUSH and self.latest_state is not None:
                 merged_result = {**self.latest_state.raw, **result}
             else:
                 merged_result = result
@@ -266,6 +280,7 @@ class NarwalJ1WebSocketClient:
                 _LOGGER.warning("Failed to parse Narwal robot state payload: %s", err)
             else:
                 self.latest_state = state
+                self._state_seq += 1
                 if self._on_state is not None and not is_solicited:
                     try:
                         self._on_state(state)
@@ -280,6 +295,7 @@ class NarwalJ1WebSocketClient:
 
         if is_solicited:
             assert isinstance(request_id, str)
+            self._pending_services.pop(request_id, None)
             fut = self._pending.pop(request_id)
             if not fut.done():
                 fut.set_result(payload)
@@ -299,16 +315,18 @@ class NarwalJ1WebSocketClient:
         req_id, encoded = self.build_command_payload(service, params)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
+        self._pending_services[req_id] = service
 
         try:
             await self._ws.send_str(encoded)
             response = await asyncio.wait_for(fut, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as err:
-            self._pending.pop(req_id, None)
             raise NarwalCommandError(f"Command {service} timed out after {timeout}s") from err
         except (aiohttp.ClientError, NarwalConnectionError) as err:
-            self._pending.pop(req_id, None)
             raise NarwalConnectionError(f"Failed to send {service}: {err}") from err
+        finally:
+            self._pending.pop(req_id, None)
+            self._pending_services.pop(req_id, None)
 
         code = response.get("code")
         if code is not None and code != 0:
@@ -317,11 +335,15 @@ class NarwalJ1WebSocketClient:
 
     async def poll_status(self, *, timeout: float = 15.0) -> NarwalRobotState:
         """Request full J1 robot status via /pita/info/all."""
+        seq_before = self._state_seq
         resp = await self.send_command(SVC_INFO_ALL, {}, timeout=timeout)
+        if self._state_seq > seq_before and self.latest_state is not None:
+            return self.latest_state
         result = resp.get("result")
         if isinstance(result, dict):
             state = NarwalRobotState.from_payload(result)
             self.latest_state = state
+            self._state_seq += 1
             return state
         if self.latest_state is not None:
             return self.latest_state
