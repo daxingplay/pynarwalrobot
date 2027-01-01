@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .coverage
+coverage.lcov
 coverage.xml
 htmlcov/
 dist/
