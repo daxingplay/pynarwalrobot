@@ -80,7 +80,7 @@ def test_parse_int_csv():
     assert parse_int_csv("[4, 5]") == [4, 5]
     assert parse_int_csv([{"room_id": 7}, {"room_id": 8}, "bad"]) == [7, 8]
     assert parse_int_csv("[invalid") == []
-    assert parse_int_csv("1,bad,2") == [1, 2]
+    assert parse_int_csv("1,bad,,2") == [1, 2]
     assert parse_int_csv("") == []
     assert parse_int_csv(None) == []
 
